@@ -71,6 +71,33 @@ def apply_goal_template(goal, template_path=GOAL_TEMPLATE):
     return template.replace('{instructions}', goal.strip())
 
 
+STAGE_VERDICTS = (('VERIFIED ON STAGE', 'verified'), ('FAILED ON STAGE', 'failed'),
+                  ('WAITING FOR STAGE DEPLOY', 'awaiting deploy'))
+
+
+def stage_status(goal_path, pr, last_response):
+    # Only agents whose goal asks for /verify-stage get a stage status, and only once merged.
+    if not pr or pr.get('state') != 'MERGED':
+        return None
+    try:
+        if '/verify-stage' not in goal_path.read_text():
+            return None
+    except OSError:
+        return None
+    for marker, status in STAGE_VERDICTS:
+        if marker in (last_response or ''):
+            return status
+    return 'pending'
+
+
+def read_pr(path):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get('number') else None
+
+
 def read_activity(path):
     try:
         data = json.loads(path.read_text())
@@ -767,8 +794,13 @@ class Fleet:
                 run.create(task['goal'], task.get('base', 'HEAD'), options)
 
     def status(self):
-        return [{'id': task['id'], 'repo': task['repo'], 'worktree': str(run.worktree), 'branch': run.branch,
-                 **run.state(), 'activity': read_activity(run.dir / 'activity.json')} for task, run in self.runs()]
+        rows = []
+        for task, run in self.runs():
+            state, pr = run.state(), read_pr(run.dir / 'pr.json')
+            rows.append({'id': task['id'], 'repo': task['repo'], 'worktree': str(run.worktree),
+                         'branch': run.branch, **state, 'activity': read_activity(run.dir / 'activity.json'),
+                         'pr': pr, 'stage': stage_status(run.dir / 'goal.md', pr, state.get('last_response'))})
+        return rows
 
     def note(self, task_id, text):
         for task, run in self.runs():
