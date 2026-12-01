@@ -60,15 +60,29 @@ class LocalKeeper(Ollama):
 GOAL_TEMPLATE = Path(__file__).resolve().parent.parent / '.agent-loop' / 'goal-template.md'
 
 
-def apply_goal_template(goal, template_path=GOAL_TEMPLATE):
+OPTIONAL_STEP = re.compile(r'^(\s*(?:\d+\.\s*)?)\[([^\],]+?)(?:,\s*(on|off))?\]\s*')
+
+
+def apply_goal_template(goal, template_path=GOAL_TEMPLATE, steps=None):
     # A local template wraps every new agent's goal; {instructions} marks where it goes.
+    # A line starting "[Label]" (or "[Label, off]") is an optional step the form toggles.
     try:
         template = template_path.read_text()
     except OSError:
         return goal
     if '{instructions}' not in template:
         return goal
-    return template.replace('{instructions}', goal.strip())
+    steps = steps or {}
+    kept = []
+    for line in template.splitlines(keepends=True):
+        match = OPTIONAL_STEP.match(line)
+        if not match:
+            kept.append(line)
+            continue
+        label, default = match.group(2).strip(), match.group(3) != 'off'
+        if steps.get(label, default):
+            kept.append(match.group(1) + line[match.end():])
+    return ''.join(kept).replace('{instructions}', goal.strip())
 
 
 def read_activity(path):
@@ -102,8 +116,9 @@ class SupervisedRun(ContinuousRun):
         options['worker_model'] = options.get('worker_models', {}).get(primary) or options.get('worker_model')
         if base == 'HEAD':
             base = self._fresh_default_branch() or base
+        steps = options.pop('goal_steps', None)
         if options.pop('goal_template', True):
-            goal = apply_goal_template(goal)
+            goal = apply_goal_template(goal, steps=steps)
         return super().create(goal, base, options)
 
     def _fresh_default_branch(self):
@@ -640,6 +655,10 @@ class Fleet:
                 raise ValueError('cross_repo must be a boolean')
             if 'goal_template' in options and type(options['goal_template']) is not bool:
                 raise ValueError('goal_template must be a boolean')
+            steps = options.get('goal_steps')
+            if steps is not None and (not isinstance(steps, dict) or any(
+                    not isinstance(k, str) or type(v) is not bool for k, v in steps.items())):
+                raise ValueError('goal_steps must map step labels to booleans')
             providers = options.get('workers', ['claude'])
             if (not isinstance(providers, list) or not providers
                     or any(p not in PROVIDERS for p in providers)
