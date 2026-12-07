@@ -115,9 +115,40 @@ function searchContent() {
     } catch (e) { /* the name/goal filter still works */ }
   }, 250);
 }
+function sentenceCase(text) {
+  const words = text.split(' ');
+  const titleCased = words.length > 2 && words.every(w => !/^[a-z]/.test(w));
+  return titleCased ? words.map((w, i) => i && /^[A-Z][a-z]*$/.test(w) ? w.toLowerCase() : w).join(' ') : text;
+}
 function agentName(task) {
-  return /^task-\d+$/.test(task.id) && task.goal
-    ? task.goal.trim().split('\n')[0].slice(0, 72) : task.id;
+  if (task.name) return sentenceCase(task.name);
+  if (/^task-\d+$/.test(task.id) && task.goal) return task.goal.trim().replace(/^\/goal\s+/i, '').split('\n')[0].slice(0, 72);
+  if (/^[a-z0-9]+(-[a-z0-9]+)+$/.test(task.id)) { const words = task.id.replace(/-/g, ' '); return words[0].toUpperCase() + words.slice(1); }
+  return task.id;
+}
+// One label and one group per status, so the counts, the filter and the cards agree.
+const STATUS = {
+  working: ['Working', 'working'], verifying: ['Verifying', 'working'], supervisor: ['Supervisor reviewing', 'working'],
+  retrying: ['Retrying soon', 'working'], stopping: ['Stopping', 'working'], deleting: ['Deleting', 'working'],
+  blocked: ['Needs you', 'attention'], waiting: ['Needs you', 'attention'], 'needs you': ['Needs you', 'attention'],
+  quota: ['Usage limit', 'attention'], 'cleanup failed': ['Cleanup failed', 'attention'],
+  handoff: ['Paused', 'terminal'], interactive: ['In your terminal', 'terminal'],
+  idle: ['Idle', 'idle'], ready: ['Ready', 'idle'], removed: ['Archived', 'idle'], complete: ['Done', 'complete'],
+};
+function statusOf(task) {
+  const key = task.signal || task.state, [label, group] = STATUS[key] || [key, 'idle'];
+  return {key, label, group, css: key === 'needs you' ? 'needs' : String(key).replace(/\s+/g, '-')};
+}
+function statusPill(task) { const s = statusOf(task); return `<span class="pill ${escapeHTML(s.css)}" title="${escapeHTML(s.key)}">${escapeHTML(s.label)}</span>`; }
+function cardSummary(task) {
+  const status = statusOf(task);
+  if (task.delete_requested) return task.delete_error ? 'Cleanup failed: ' + task.delete_error : 'Deletion queued';
+  if (status.group === 'attention' && task.wait_reason) return task.wait_reason;
+  if (status.key === 'handoff') return 'Paused for its terminal. Reopen the chat, or return it to the supervisor to resume.';
+  const goal = (task.goal || '').trim().replace(/^\/goal\s+/i, '');
+  const name = agentName(task).toLowerCase();
+  const next = task.next_action && task.next_action !== 'none' ? task.next_action : '';
+  return goal && !goal.toLowerCase().startsWith(name) ? goal : next || goal;
 }
 function currentFleet() { return fleets.find(f => f.id === selectedFleet); }
 function currentTask() { return currentFleet()?.tasks.find(t => t.id === selectedTask); }
@@ -129,7 +160,7 @@ function countdown(timestamp) {
   return hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m ${seconds%60}s` : `${seconds}s`;
 }
 function chooseTask(id) {
-  if (id !== selectedTask) { disconnectTerminal(); $('worker-terminal-output').textContent = 'Loading worker output…'; }
+  if (id !== selectedTask) { disconnectTerminal(); $('native-error').hidden = true; $('worker-terminal-output').textContent = 'Loading worker output…'; }
   selectedTask = id;localStorage.setItem('loop-task',id);
   selectTab(['native','changes'].includes(localStorage.getItem('loop-tab')) ? localStorage.getItem('loop-tab') : 'terminal'); render(); loadLogs();
   if (matchMedia('(max-width:1120px)').matches) document.querySelector('.inspector').scrollIntoView({block:'start',behavior:'smooth'});
@@ -147,13 +178,14 @@ function render() {
   $('fleet-list').innerHTML = fleets.map(f => `<button class="fleet-link ${f.id === selectedFleet ? 'active' : ''}" data-fleet="${escapeHTML(f.id)}"><span>${escapeHTML(f.name)}</span><small>${f.tasks.length}</small></button>`).join('');
   $('fleet-list').querySelectorAll('button').forEach(b => b.onclick = () => chooseFleet(b.dataset.fleet));
   $('title').textContent = 'Agent workspace';
-  $('fleet-label').textContent = 'SUPERVISOR';
+  $('fleet-label').textContent = 'Supervisor';
   $('subtitle').textContent = fleet?.error || '';
   $('subtitle').title = fleet?.home || '';
   $('stat-total').textContent = tasks.length;
-  $('stat-active').textContent = tasks.filter(t => t.state === 'working' || t.state === 'verifying').length;
-  $('stat-waiting').textContent = tasks.filter(t => ['waiting','blocked'].includes(t.state)).length;
-  $('stat-done').textContent = tasks.filter(t => t.state === 'complete').length;
+  const inGroup = group => tasks.filter(t => statusOf(t).group === group).length;
+  $('stat-active').textContent = inGroup('working');
+  $('stat-waiting').textContent = inGroup('attention');
+  $('stat-done').textContent = inGroup('complete');
   $('stat-waiting').closest('div').classList.toggle('has-items', Number($('stat-waiting').textContent) > 0);
   renderTokenMonitor(fleet);
   $('worker-count').textContent = String(tasks.length);
@@ -161,7 +193,8 @@ function render() {
   $('empty').hidden = tasks.length > 0; $('workspace').hidden = tasks.length === 0;
   $('fleet-actions').hidden = !fleet;
   if (fleet) {
-    $('manager-state').textContent = fleet.running ? 'Manager running' : 'Manager stopped';
+    $('manager-state').textContent = fleet.running ? 'Supervisor running' : 'Supervisor stopped';
+    $('stop').hidden = !fleet.running; $('resume').hidden = !!fleet.running;
     $('manager-state').className = 'pill' + (fleet.running ? ' working' : '');
     $('stop').disabled = !fleet.running; $('resume').title = tasks.length ? '' : 'Add an agent first'; $('resume').disabled = !tasks.length || fleet.running || allTasks.some(t => t.terminal_open && t.terminal_mode === 'shell');
     $('keeper-status').textContent = fleet.keeper?.enabled ? `Optional keeper: ${fleet.keeper.model}` : 'Local keeper: off (deterministic recovery)';
@@ -171,14 +204,17 @@ function render() {
   const status = $('worker-filter').value;
   const visibleTasks = tasks.filter(t => {
     const matchesQuery = !query || `${t.id} ${t.repo} ${t.goal}`.toLowerCase().includes(query) || !!contentHits[t.id];
-    const matchesStatus = !status || (status === 'attention' ? ['waiting','blocked'].includes(t.state)
-      : status === 'working' ? ['working','verifying'].includes(t.state) : t.state === status);
+    const matchesStatus = !status || statusOf(t).group === status;
     return matchesQuery && matchesStatus;
   });
   const openAgentMenu = $('workers').querySelector('details[open]')?.dataset.agentMenu;
-  $('workers').innerHTML = visibleTasks.map(t => {
-    return `<article class="worker-card ${t.id === selectedTask ? 'selected' : ''}" data-task="${escapeHTML(t.id)}"><button class="worker-select" aria-label="Open agent ${escapeHTML(agentName(t))}"><div class="worker-top"><strong>${escapeHTML(agentName(t))}</strong>${pill(t.signal || t.state)}</div><span class="repo" title="${escapeHTML(t.repo)}">${escapeHTML(t.repo.split(/[\\/]/).filter(Boolean).pop())}</span><div class="goal">${query && contentHits[t.id] && contentHits[t.id].where !== 'goal' ? `<em>In ${escapeHTML(contentHits[t.id].where)}:</em> …${escapeHTML(contentHits[t.id].text)}…` : escapeHTML(t.delete_requested ? (t.delete_error ? 'Cleanup failed: '+t.delete_error : 'Deletion queued') : t.state === 'waiting' && t.wait_reason ? t.wait_reason : t.goal || t.next_action)}</div></button><details class="agent-card-menu" data-agent-menu="${escapeHTML(t.id)}" ${openAgentMenu === t.id ? 'open' : ''}><summary aria-label="Options for ${escapeHTML(agentName(t))}">⋯</summary><div class="agent-card-actions"><button data-archive="${escapeHTML(t.id)}" ${t.delete_requested || t.terminal_requested ? 'disabled' : ''}>Archive agent</button><button class="danger" data-delete="${escapeHTML(t.id)}" ${t.delete_requested && !t.delete_error ? 'disabled' : ''}>${t.delete_error ? 'Retry cleanup' : 'Delete &amp; clean up'}</button></div></details></article>`;
-  }).join('') || '<p class="list-empty">No matching agents.</p>';
+  const card = t => {
+    return `<article class="worker-card ${t.id === selectedTask ? 'selected' : ''} ${statusOf(t).group === 'attention' ? 'needs-you' : ''}" data-task="${escapeHTML(t.id)}"><button class="worker-select" aria-label="Open agent ${escapeHTML(agentName(t))}"><div class="worker-top"><strong>${escapeHTML(agentName(t))}</strong>${statusPill(t)}</div><span class="repo" title="${escapeHTML(t.repo)}">${escapeHTML(t.repo.split(/[\\/]/).filter(Boolean).pop())}</span><div class="goal">${query && contentHits[t.id] && contentHits[t.id].where !== 'goal' ? `<em>In ${escapeHTML(contentHits[t.id].where)}:</em> …${escapeHTML(contentHits[t.id].text)}…` : escapeHTML(cardSummary(t))}</div></button><details class="agent-card-menu" data-agent-menu="${escapeHTML(t.id)}" ${openAgentMenu === t.id ? 'open' : ''}><summary aria-label="Options for ${escapeHTML(agentName(t))}">⋯</summary><div class="agent-card-actions"><button data-archive="${escapeHTML(t.id)}" ${t.delete_requested || t.terminal_requested ? 'disabled' : ''}>Archive agent</button><button class="danger" data-delete="${escapeHTML(t.id)}" ${t.delete_requested && !t.delete_error ? 'disabled' : ''}>${t.delete_error ? 'Retry cleanup' : 'Delete &amp; clean up'}</button></div></details></article>`;
+  };
+  const needsYou = status ? [] : visibleTasks.filter(t => statusOf(t).group === 'attention');
+  $('workers').innerHTML = !visibleTasks.length ? '<p class="list-empty">No matching agents.</p>'
+    : needsYou.length ? `<p class="list-group needs">Needs you · ${needsYou.length}</p>${needsYou.map(card).join('')}<p class="list-group">Other agents</p>${visibleTasks.filter(t => !needsYou.includes(t)).map(card).join('')}`
+    : visibleTasks.map(card).join('');
   $('workers').querySelectorAll('[data-task]').forEach(card => {
     card.querySelector('.worker-select').onclick = () => chooseTask(card.dataset.task);
   });
@@ -199,8 +235,8 @@ function render() {
     effortPicker($('agent-model'), $('agent-effort'), task.worker_effort || 'medium');
   }
   $('save-agent-model').disabled = !!currentFleet()?.running || !!task.attempt;
-  $('worker-output-status').textContent = `${task.signal || task.state} · read-only · updates live`;
-  $('task-title').textContent = agentName(task); $('task-title').title = task.id; $('task-status').className = `pill ${task.state}`; $('task-status').textContent = task.signal || task.state;
+  $('worker-output-status').textContent = `${statusOf(task).label} · read-only · updates live`;
+  $('task-title').textContent = agentName(task); $('task-title').title = task.id; $('task-status').className = `pill ${statusOf(task).css}`; $('task-status').textContent = statusOf(task).label;
   const deployment=fleet.deployment;
   $('deploy-agent').hidden=!deployment || task.repo !== deployment.checkout;
   const deploymentBusy=deployment?.job && !['complete','failed'].includes(deployment.job.stage);
@@ -347,10 +383,12 @@ function conversationItems(output) {
       else if(e.type === 'turn.completed') add({kind:'status',text:'Turn completed'});
       else if(e.type === 'error' || e.error) add({kind:'error',text:typeof e.message === 'string' ? e.message : JSON.stringify(e.error || e)});
       else if(typeof e.message === 'string') add({kind:'message',text:e.message});
-    } catch { if(!/^\s*[\[{]/.test(line)) add({kind:'message',text:line}); /* truncated JSON stays in the Run log */ }
+    } catch { if(!/^\s*[\[{]/.test(line) && !isJsonFragment(line)) add({kind:'message',text:line}); /* truncated JSON stays in the Run log */ }
   }
   return items;
 }
+// The tail of a JSON event cut off at the start of the output: escaped quotes or newlines, ending in a closing bracket.
+function isJsonFragment(line) { return /\\["n]/.test(line) && /["}\]],?\s*$/.test(line); }
 function formatMessage(text) {
   return String(text).split(/(```[\s\S]*?(?:```|$))/g).map(part => {
     if(part.startsWith('```')) return `<pre class="message-code">${escapeHTML(part.replace(/^```[^\n]*\n?/,'').replace(/```$/,''))}</pre>`;
@@ -586,9 +624,10 @@ $('note-form').onsubmit = async event => {
 // Find-in-view for the Conversation and Run log panels: highlights matches, opens matching command cards.
 const findBar = document.createElement('div');
 findBar.id = 'find-bar'; findBar.className = 'find-bar'; findBar.hidden = true;
-findBar.innerHTML = '<input id="find-input" type="search" aria-label="Search this agent\'s work" placeholder="Search this agent\'s work…  (⌘F)"><span id="find-count" class="muted" aria-live="polite"></span><button type="button" id="find-prev" class="button small" aria-label="Previous match">↑</button><button type="button" id="find-next" class="button small" aria-label="Next match">↓</button>';
+findBar.innerHTML = '<input id="find-input" type="search" aria-label="Search this agent\'s work" placeholder="Search this agent\'s work…  (⌘F)"><span id="find-count" class="muted" aria-live="polite"></span><button type="button" id="find-prev" class="button small" aria-label="Previous match">↑</button><button type="button" id="find-next" class="button small" aria-label="Next match">↓</button><button type="button" id="find-close" class="icon-button" aria-label="Close search">×</button>';
 $('native-panel').before(findBar);
-let findIndex = 0;
+let findIndex = 0, findOpen = false;
+function showFindBar(open) { findOpen = open; findBar.hidden = !open || !findPanel(); if (!open) { $('find-input').value = ''; applyFind(); } }
 function findPanel() { return activeTab === 'terminal' ? $('worker-terminal-output') : activeTab === 'activity' ? $('activity') : null; }
 function clearFind(panel) {
   panel.querySelectorAll('mark.find-hit').forEach(m => m.replaceWith(document.createTextNode(m.textContent)));
@@ -626,14 +665,15 @@ function stepFind(delta) {
   findIndex = (findIndex + delta + count) % count; applyFind(true);
 }
 $('find-input').oninput = () => { findIndex = 0; applyFind(true); };
-$('find-input').onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); stepFind(event.shiftKey ? -1 : 1); } else if (event.key === 'Escape') { $('find-input').value = ''; applyFind(); } };
+$('find-input').onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); stepFind(event.shiftKey ? -1 : 1); } else if (event.key === 'Escape') showFindBar(false); };
+$('find-close').onclick = () => showFindBar(false);
 $('find-next').onclick = () => stepFind(1); $('find-prev').onclick = () => stepFind(-1);
 document.addEventListener('keydown', event => {
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && findPanel() && !$('create-dialog').open) { event.preventDefault(); $('find-input').focus(); $('find-input').select(); }
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && findPanel() && !$('create-dialog').open) { event.preventDefault(); showFindBar(true); $('find-input').focus(); $('find-input').select(); }
 });
 function selectTab(tab) {
   activeTab = tab;
-  findBar.hidden = !['terminal','activity'].includes(tab);localStorage.setItem('loop-tab',tab);
+  findBar.hidden = !findOpen || !['terminal','activity'].includes(tab);localStorage.setItem('loop-tab',tab);
   if(selectedTask) {localStorage.setItem('loop-task',selectedTask);const url=new URL(location.href);url.searchParams.set('agent',selectedTask);url.searchParams.set('tab',tab);history.replaceState(null,'',url.href);}
   document.querySelectorAll('[data-tab]').forEach(b => { b.classList.toggle('active', b.dataset.tab === tab); b.setAttribute('aria-selected', String(b.dataset.tab === tab)); b.tabIndex = b.dataset.tab === tab ? 0 : -1; });
   for (const name of ['native','activity','terminal','changes','usage','decisions']) $(name+'-panel').hidden = name !== tab;
@@ -658,6 +698,7 @@ function disconnectTerminal() {
   $('native-terminal').hidden=true; $('native-terminal').replaceChildren(); $('native-placeholder').hidden=false;
   $('terminal').hidden = true; $('terminal').replaceChildren(); $('terminal-state').textContent = 'Local worktree shell';
 }
+function showNativeError(message) { $('native-error').textContent = message; $('native-error').hidden = false; terminal?.writeln('\r\n[' + message + ']'); }
 async function connectTerminal(mode='shell',takeover=false) {
   if (socket?.readyState === WebSocket.OPEN && !takeover) return;
   disconnectTerminal();
@@ -671,12 +712,12 @@ async function connectTerminal(mode='shell',takeover=false) {
   if(mode === 'agent') terminal.writeln('Starting agent CLI…');
   socket = new WebSocket(`ws://${location.host}/api${taskURL()}/terminal?mode=${mode}${takeover ? '&takeover=1' : ''}`); socket.binaryType = 'arraybuffer';
   const ws = socket;
-  ws.onopen = () => { nativeReconnectAttempts=0; $('terminal-state').textContent = mode === 'agent' ? '● Connected · agent' : '● Connected · local shell'; ws.send(JSON.stringify({type:'resize',cols:terminal.cols,rows:terminal.rows})); terminal.focus(); refresh(); };
+  ws.onopen = () => { nativeReconnectAttempts=0; $('native-error').hidden=true; $('terminal-state').textContent = mode === 'agent' ? '● Connected · agent' : '● Connected · local shell'; ws.send(JSON.stringify({type:'resize',cols:terminal.cols,rows:terminal.rows})); terminal.focus(); refresh(); };
   ws.onmessage = event => {
     if (typeof event.data !== 'string') terminal?.write(new Uint8Array(event.data));
     else { try { const e = JSON.parse(event.data); if(e.type === 'detached') {ws.detached=true;toast(e.message);terminal?.writeln('\r\n['+e.message+']');} if (e.type === 'exit') { ws.exited=true; terminal?.writeln(`\r\n[${mode === 'agent' ? 'Agent' : 'Shell'} exited: ${e.code}]`); refresh(); } } catch {} }
   };
-  ws.onerror = () => toast(mode === 'agent' ? 'Cannot attach to the agent yet. Wait for the worker turn to finish, and close any other tab attached to this terminal.' : 'Cannot attach. Stop the manager, reconcile workers, and close any other terminal tab first.', true);
+  ws.onerror = () => mode === 'agent' ? showNativeError('Cannot attach yet. The worker may still be finishing its turn, or another tab is attached: press Reconnect here to take it over.') : toast('Cannot attach. Stop the manager, reconcile workers, and close any other terminal tab first.', true);
   ws.onclose = () => {
     $('terminal-state').textContent = 'Disconnected · terminal may still be running';
     if(mode === 'agent' && !ws.exited && !ws.detached && socket === ws && nativeReconnectAttempts < 3) {nativeReconnectAttempts++;socket=null;}
@@ -686,6 +727,7 @@ async function connectTerminal(mode='shell',takeover=false) {
   terminal.onResize(({cols,rows}) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type:'resize',cols,rows})); });
 }
 $('open-terminal').onclick=()=>connectTerminal('shell');
+$('show-shell').onclick=()=>{ $('agent-settings').open=false; selectTab('terminal'); $('shell-settings').open=true; $('shell-settings').scrollIntoView({block:'nearest'}); };
 function nativeBody() {
   const body={program:$('native-program').value};
   if(body.program === 'custom') {body.command=$('native-command').value;body.resume_command=$('native-resume').value;}
