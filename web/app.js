@@ -913,9 +913,24 @@ function confirmDialog(title, message, okLabel) {
     dialog.addEventListener('close', onClose); dialog.showModal(); $('confirm-cancel').focus();
   });
 }
+async function returnTerminalBeforeDelete(id) {
+  const task = currentFleet()?.tasks.find(t => t.id === id);
+  if (!task?.terminal_requested) return true;
+  const releaseURL = `/fleets/${encodeURIComponent(selectedFleet)}/tasks/${encodeURIComponent(id)}/native/release`;
+  if (id === selectedTask) { nativeAutoAttach = null; disconnectTerminal(); }
+  const result = await api(releaseURL, {});
+  if (!result.needs_verification) return true;
+  if (!await confirmDialog('Terminal processes may still be running', `The terminal was stopped, but detached processes may still be running in ${result.worktree}. Confirm that no terminal process can write to this worktree before it is deleted.`, 'They have exited, delete')) {
+    toast('Agent kept. Its worktree stays reserved until terminal processes have exited.', true);
+    return false;
+  }
+  await api(releaseURL, {verified_no_writers: true});
+  return true;
+}
 async function deleteAgent(id) {
   if (!await confirmDialog(`Delete agent "${id}"?`, `This discards all uncommitted files and commits on its worker branch, its worktree, and saved conversation/run history. This cannot be undone. Its open terminal will close; any current worker turn will finish before cleanup. Other agents keep running. The project repository is kept.`, 'Delete & clean up')) return;
   try {
+    if (!await returnTerminalBeforeDelete(id)) return;
     const result = await api(`/supervisor/agents/${encodeURIComponent(id)}/delete`, {confirm:true});
     await refresh(); if(result.cleanup_error) { toast('Cleanup failed: '+result.cleanup_error,true); return; }
     toast(result.queued ? 'Deletion queued. This agent will be cleaned up after its current turn finishes.' : 'Agent deleted; worktree, worker branch and saved history cleaned up.');
